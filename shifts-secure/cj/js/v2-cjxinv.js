@@ -26,6 +26,14 @@
   function deny() { toast('You can\'t make an extra work invoice with this login.'); }
   function everyInv() { return (DB && (DB.__ivReal || DB.clientInvoices)) || []; }
   function siteOf(code) { return (DB.sites || []).filter(function (s) { return s.code === code; })[0] || null; }
+  /* Master's site label: the owner sees CODE · ownerName. Everyone else sees the code. Never "CODE – CODE". */
+  function siteLabel(siteOrCode, storedName) {
+    if (typeof cjSiteLabel === 'function') return cjSiteLabel(siteOrCode);
+    var s = (siteOrCode && siteOrCode.code) ? siteOrCode : siteOf(siteOrCode);
+    var code = s ? s.code : String(siteOrCode == null ? '' : siteOrCode);
+    var name = (s && s.name && s.name !== code) ? s.name : (storedName && storedName !== code ? storedName : '');
+    return name ? (code + ' – ' + name) : code;
+  }
   function sites() {
     return (DB.sites || []).filter(function (s) {
       return s && s.code && s.code !== 'TEST-PRACTICE' && (s.companyId || 'cj') === 'cj' && s.firmId && user(s.firmId);
@@ -105,7 +113,7 @@
     L.push(['b', 'Invoice ' + i.number]);
     L.push(['t', 'Billed to: ' + (f ? f.name : '')]);
     L.push(['t', 'Invoice date: ' + longDate(i.workDate || i.issued)]);
-    L.push(['t', 'Extra work' + (i.site ? ' at ' + i.site + (i.siteName ? ' – ' + i.siteName : '') : '')]);
+    L.push(['t', 'Extra work' + (i.site ? ' at ' + siteLabel(i.site, i.siteName) : '')]);
     L.push(['t', 'Due: ' + longDate(i.due) + ' | Status: ' + (st.t || '') + (i.paidAt ? ' ' + longDate(i.paidAt) : '')]);
     L.push(['g']);
     L.push(['t', 'Additional work:']);
@@ -156,7 +164,7 @@
     return '<form data-form="cjxinv" id="cjxform">' +
       '<p class="cjx-hint">Amounts are before HST. This does not change the monthly invoice.</p>' +
       '<div><label class="req">Site</label><select name="site" id="cjxsite" required data-calc="cjx" aria-label="Site"><option value="">Choose a site…</option>' +
-      S.map(function (s) { var f = user(s.firmId); return '<option value="' + esc(s.code) + '">' + esc(s.code + ' – ' + s.name + (f ? ' – ' + f.name : '')) + '</option>'; }).join('') +
+      S.map(function (s) { var f = user(s.firmId); return '<option value="' + esc(s.code) + '">' + esc(siteLabel(s) + (f ? ' – ' + f.name : '')) + '</option>'; }).join('') +
       '</select></div>' +
       '<div class="cjx-date">' + inp('date', 'Invoice date', today(), { type: 'date', req: true }) + '</div>' +
       '<div id="cjxlines">' + lineHtml() + '</div>' +
@@ -297,7 +305,7 @@
     }
     var who = user(i.firmId);
     var cols = (who && row.indexOf('<td>' + esc(who.name) + '</td>') >= 0) || row.split('<td').length > 11 ? 12 : 10;
-    var detail = '</tr><tr class="cjxlines" data-extra="' + esc(i.number) + '"><td colspan="' + cols + '" class="small"><b>Extra work</b>' + (i.site ? ' · ' + esc(i.site + (i.siteName ? ' – ' + i.siteName : '')) : '') + (lineBits(i) ? ': ' + lineBits(i) : '') + (i.note ? '<div>Note: ' + esc(i.note) + '</div>' : '') + '</td></tr>';
+    var detail = '</tr><tr class="cjxlines" data-extra="' + esc(i.number) + '"><td colspan="' + cols + '" class="small"><b>Extra work</b>' + (i.site ? ' · ' + esc(siteLabel(i.site, i.siteName)) : '') + (lineBits(i) ? ': ' + lineBits(i) : '') + (i.note ? '<div>Note: ' + esc(i.note) + '</div>' : '') + '</td></tr>';
     return x.slice(0, at) + row + detail + x.slice(end + 5);
   }
   if (typeof clientInvoicesHtml === 'function') {
