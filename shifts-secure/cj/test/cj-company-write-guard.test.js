@@ -215,6 +215,96 @@ test('twenty client sites are not rewritten when nothing changed, and a partial 
   assert.equal(okIns.ok, true);
 });
 
+function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
+
+test('a session delete removes the key, including nested, and never-loaded keys stay', function () {
+  var server = {
+    phone: '9025550100',
+    nickname: 'Pat',
+    note: null,
+    profile: {
+      smsConsent: true,
+      payRate: 17,
+      pickup: '1 Fake Street',
+      address: { line1: '1 Fake Street', line2: 'Unit 2', city: 'Charlottetown' }
+    }
+  };
+  /* Loaded copy never included phone, note, profile.pickup, or address.city. */
+  var baseline = {
+    nickname: 'Pat',
+    profile: {
+      smsConsent: true,
+      payRate: 17,
+      address: { line1: '1 Fake Street', line2: 'Unit 2' }
+    }
+  };
+  var local = {
+    profile: {
+      smsConsent: true,
+      address: { line1: '1 Fake Street' }
+    }
+  };
+  var patch = G.diffPatch(baseline, local);
+  assert.equal(G.isDeleted(patch.nickname), true);
+  assert.equal(G.isDeleted(patch.profile.payRate), true);
+  assert.equal(G.isDeleted(patch.profile.address.line2), true);
+  assert.equal(has(patch, 'phone'), false);
+  assert.equal(has(patch, 'note'), false);
+  assert.equal(has(patch.profile, 'pickup'), false);
+  assert.equal(has(patch.profile.address, 'city'), false);
+
+  var plan = G.planSave({
+    id: 'cj-worker-1',
+    serverCompany: 'cj',
+    localCompany: 'cj',
+    baseline: baseline,
+    local: local,
+    serverData: server,
+    mustConfirmCompany: true
+  });
+  assert.equal(plan.action, 'write');
+  assert.equal(has(plan.data, 'nickname'), false);
+  assert.equal(plan.data.nickname, undefined);
+  assert.equal(plan.data.phone, '9025550100');
+  assert.equal(plan.data.note, null);
+  assert.equal(has(plan.data.profile, 'payRate'), false);
+  assert.equal(plan.data.profile.smsConsent, true);
+  assert.equal(plan.data.profile.pickup, '1 Fake Street');
+  assert.equal(plan.data.profile.address.line1, '1 Fake Street');
+  assert.equal(has(plan.data.profile.address, 'line2'), false);
+  assert.equal(plan.data.profile.address.city, 'Charlottetown');
+  assert.equal(JSON.stringify(plan.data).indexOf('__cjDelete'), -1);
+
+  /* Setting a value to null keeps the key. That is not a delete. */
+  var cleared = G.planSave({
+    id: 'cj-worker-1',
+    serverCompany: 'cj',
+    localCompany: 'cj',
+    baseline: { nickname: 'Pat', phone: '9025550100' },
+    local: { nickname: null, phone: '9025550100' },
+    serverData: { nickname: 'Pat', phone: '9025550100', email: 'pat@example.com' },
+    mustConfirmCompany: true
+  });
+  assert.equal(cleared.action, 'write');
+  assert.equal(has(cleared.data, 'nickname'), true);
+  assert.equal(cleared.data.nickname, null);
+  assert.equal(cleared.data.email, 'pat@example.com');
+
+  /* Deleting a whole object the session had loaded removes that key. */
+  var dropped = G.planSave({
+    id: 'cj-worker-1',
+    serverCompany: 'cj',
+    localCompany: 'cj',
+    baseline: { profile: { payRate: 17 }, phone: '9025550100' },
+    local: { phone: '9025550100' },
+    serverData: { profile: { payRate: 17, pickup: '1 Fake Street' }, phone: '9025550100' },
+    mustConfirmCompany: true
+  });
+  assert.equal(dropped.action, 'write');
+  assert.equal(has(dropped.data, 'profile'), false);
+  assert.equal(dropped.data.phone, '9025550100');
+});
+
 test('an unread row and a missing company are not written', function () {
   var noRead = G.planSave({ id: 'cj-1', serverCompany: '', localCompany: '', baseline: { name: 'A' }, local: { name: 'B' }, serverData: null, mustConfirmCompany: true });
   assert.equal(noRead.action, 'skip');

@@ -5,7 +5,10 @@
    profile, or anything else the screen never loaded.
    reg_account_save replaces the whole data object. The caller must pass the merged
    object from planSave, never the raw local copy. If the row cannot be read, or its
-   company_id is not 'cj', planSave says skip and the caller must not write. */
+   company_id is not 'cj', planSave says skip and the caller must not write.
+   A key removed during this session (present in the loaded copy, absent now) is
+   deleted from the merged object, including inside nested objects. A key the loaded
+   copy never had is not a delete. Null is stored only when the session sets null. */
 (function (root, factory) {
   var api = factory();
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
@@ -30,6 +33,12 @@
     return '';
   }
 
+  /* A delete is this sentinel, not null. Null is a real value a session can store.
+     The sentinel never comes from account data, so it cannot collide with a field. */
+  var DELETED = {};
+  function isDeleted(v) { return v === DELETED; }
+  function plain(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+
   /* Key order must not count as a change. Arrays keep their order. */
   function stable(v) {
     return JSON.stringify(v, function (k, val) {
@@ -41,31 +50,52 @@
   }
   function same(a, b) { return stable(a) === stable(b); }
 
-  /* Keys present on the server and missing from both the loaded copy and the
-     current copy are not in this patch, so a later merge leaves them alone. */
+  /* A key is a delete only when this session's loaded copy had it and the
+     current copy does not. A key missing from both was never loaded, so it is
+     not in the patch and the server value stays. Nested objects use the same rule. */
   function diffPatch(baseline, local) {
-    var before = baseline && typeof baseline === 'object' ? baseline : {};
-    var now = local && typeof local === 'object' ? local : {};
-    var keys = {}, patch = {}, k;
+    var before = plain(baseline) ? baseline : {};
+    var now = plain(local) ? local : {};
+    return diffInto(before, now);
+  }
+  function diffInto(before, now) {
+    var keys = {}, patch = {};
     Object.keys(before).forEach(function (key) { keys[key] = 1; });
     Object.keys(now).forEach(function (key) { keys[key] = 1; });
     Object.keys(keys).forEach(function (key) {
-      if (same(before[key], now[key])) return;
-      if (!Object.prototype.hasOwnProperty.call(now, key)) patch[key] = null;
-      else patch[key] = now[key];
+      var had = Object.prototype.hasOwnProperty.call(before, key);
+      var has = Object.prototype.hasOwnProperty.call(now, key);
+      if (had && !has) { patch[key] = DELETED; return; }
+      if (!has) return;
+      if (!had) { patch[key] = now[key]; return; }
+      var b = before[key], n = now[key];
+      if (plain(b) && plain(n)) {
+        var nested = diffInto(b, n);
+        if (Object.keys(nested).length) patch[key] = nested;
+        return;
+      }
+      if (!same(b, n)) patch[key] = n;
     });
     return patch;
   }
 
-  /* Objects merge one level at a time. A local profile that only has a pay rate
-     does not erase the server profile's other keys. Arrays and scalars replace. */
+  /* Apply the patch onto a copy of the server row. Delete markers remove the
+     key. Other objects merge, so a field the session never loaded stays. */
   function mergePatch(server, patch) {
-    var out = JSON.parse(JSON.stringify(server == null ? {} : server));
+    var out = {};
+    if (plain(server)) {
+      try { out = JSON.parse(JSON.stringify(server)); } catch (e) { out = {}; }
+      if (!plain(out)) out = {};
+    }
     Object.keys(patch || {}).forEach(function (k) {
       var v = patch[k];
-      var cur = out[k];
-      if (v && typeof v === 'object' && !Array.isArray(v) && cur && typeof cur === 'object' && !Array.isArray(cur)) out[k] = mergePatch(cur, v);
-      else out[k] = v;
+      if (isDeleted(v)) { delete out[k]; return; }
+      if (plain(v)) {
+        var cur = out[k];
+        out[k] = mergePatch(plain(cur) ? cur : {}, v);
+        return;
+      }
+      out[k] = (v && typeof v === 'object') ? JSON.parse(JSON.stringify(v)) : v;
     });
     return out;
   }
@@ -124,6 +154,7 @@
 
   return {
     companyOf: companyOf,
+    isDeleted: isDeleted,
     diffPatch: diffPatch,
     mergePatch: mergePatch,
     planSave: planSave,
