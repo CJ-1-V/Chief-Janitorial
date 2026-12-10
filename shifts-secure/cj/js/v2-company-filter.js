@@ -121,7 +121,8 @@
     if (db.users) {
       db.users = db.users.filter(function (u) {
         if (u.type === 'firm') return firmCo(u) === co;
-        /* Keep non-firm accounts (workers/office/subs) — dual employees share auth; shell filters sites */
+        /* Keep non-firm accounts on screen (UnScramble crew stay view-only).
+           store-supabase.js refuses to write any row whose company is not cj. */
         return true;
       });
       db.users.forEach(function (u) {

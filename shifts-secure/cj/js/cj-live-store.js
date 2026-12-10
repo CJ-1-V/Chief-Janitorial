@@ -60,7 +60,7 @@
         var v = await sb.rpc('cj_client_visit_logs', { p_from: addD(day(), -120), p_to: addD(day(), 1) });
         D.visitLogs = !v.error && Array.isArray(v.data) ? v.data : []; continue;
       }
-      var q = await sb.from(col.t).select('id,data').order('created_at');
+      var q = await sb.from(col.t).select('id,data').eq('company_id', 'cj').order('created_at');
       var rows = !q.error && q.data ? q.data : [];
       if (col.virt) { LOADED[col.c] = {}; rows.forEach(function (r) { LOADED[col.c][r.id] = st(r.data || {}); }); }
       if (col.c === '__prefs') { var by = {}; rows.forEach(function (r) { by[r.id] = r.data || {}; }); (D.sites || []).forEach(function (s) { if (by[s.code] && Array.isArray(by[s.code].photoTasks)) s.photoTasks = by[s.code].photoTasks; }); continue; }
@@ -108,7 +108,7 @@
     for (var i = plan.length - 1; i >= 0; i--) {                       // removals first, children before parents
       var p = plan[i]; for (var bk in p.base) if (!(bk in p.now)) {
         if (!p.col.del(x, null)) { delete p.base[bk]; continue; }        // e.g. a list trimmed on screen: nothing to remove for this role
-        var dq = await sb.from(p.col.t).delete().eq('id', bk).select('id');
+        var dq = await sb.from(p.col.t).delete().eq('id', bk).eq('company_id', 'cj').select('id');
         if (dq.error) bad(dq.error); else delete p.base[bk];
       }
     }
@@ -122,8 +122,8 @@
         catch (e) { bad(e); continue; }
         var data = JSON.parse(it.pl), q;
         if (isNew) { q = await sb.from(c.t).insert({ id: k, company_id: 'cj', data: data });
-          if (q.error && q.error.code === '23505' && c.upd(x, it.r)) q = await sb.from(c.t).update({ data: data }).eq('id', k).select('id'); }
-        else { q = await sb.from(c.t).update({ data: data }).eq('id', k).select('id'); if (!q.error && !(q.data || []).length) q = { error: { message: 'Not allowed for your account.' } }; }
+          if (q.error && q.error.code === '23505' && c.upd(x, it.r)) q = await sb.from(c.t).update({ data: data }).eq('id', k).eq('company_id', 'cj').select('id'); }
+        else { q = await sb.from(c.t).update({ data: data }).eq('id', k).eq('company_id', 'cj').select('id'); if (!q.error && !(q.data || []).length) q = { error: { message: 'Not allowed for your account.' } }; }
         if (q.error) bad(q.error); else base[k] = it.pl;
       }
     }

@@ -70,6 +70,11 @@
     return d;
   }
   function skipRow(coll, row) {
+    /* Lowest-layer company check is in the write itself. This keeps a non-CJ row
+       out of the baseline so a later flush cannot update or delete it. */
+    var g = window.CJ_WRITE_GUARD;
+    if (g && g.companyOf(row) && g.companyOf(row) !== 'cj') return true;
+    if (!g && row && (row.companyId === 'us' || row.company_id === 'us' || row.usCrew === true || row.crewView === true)) return true;
     if (coll === 'users') return row.type === 'admin' || row.employerView || row.crewView || row.anonymous
       || !!row.preloaded                                   // saved as 'clientRecs' (reg_clients)
       || (ROLE === 'firm' && !!MY_ID && row.id !== MY_ID);  // a farm login only ever saves its own account (the client record is office-edited)
@@ -245,7 +250,7 @@
         if (!q.error && q.data && q.data[0]) { var tmp = r.no; r.no = q.data[0][NO]; r.createdAt = q.data[0].created_at || r.createdAt; swapTempNo(tmp, r.no); renumbered = true; crName(r); }
       } else {
         var upd = Object.assign({}, cols); delete upd.client_id;
-        q = await sb.from(T).update(upd).eq('id', r.id).select('id');
+        q = await sb.from(T).update(upd).eq('id', r.id).eq('company_id', CO).select('id');
         if (!q.error && !(q.data || []).length) q = { error: { message: 'Not allowed for your account.' } };
       }
       if (q.error) { failed++; firstErr = firstErr || q.error; continue; }
@@ -295,7 +300,7 @@
     db.users.forEach(applyMasks);
     if (OFFICE) {                                       // 016i: voided manual hours + Wagepoint export records (office-only tables, not in reg_snapshot)
       for (var mk of ['timeVoided', 'payExports']) {
-        var mq = await sb.from(MAP[mk]).select('id,data').order('created_at');
+        var mq = await sb.from(MAP[mk]).select('id,data').eq('company_id', CO).order('created_at');
         db[mk] = (!mq.error && mq.data) ? mq.data.map(function (x) { return Object.assign(x.data || {}, { id: x.id }); }) : [];
       }
     }
@@ -388,13 +393,18 @@
   }
   function warnOnce(sig, msg) { if (WARNED[sig]) return; WARNED[sig] = 1; toast(msg); }
 
+  function guardApi() { return window.CJ_WRITE_GUARD || null; }
   async function flush() {
     if (BUSY) { AGAIN = true; return; }
     if (!SIGNED_IN || !ME || HOLD) return;
+    if (CO !== 'cj') { console.warn('[cj-guard] skipped flush because this app company is "' + CO + '", not "cj"'); return; }
     BUSY = true; var failed = 0, firstErr = null;
     try {
-      // keep the Shift Tracker clock reminders current (informational only – never blocks clocking)
-      (OFFICE ? DB.users.filter(function (u) { return u.type === 'worker' || u.type === 'employee'; }) : (ME.type === 'worker' || ME.type === 'employee') ? [ME] : []).forEach(function (u) {
+      /* Do not rewrite clockReminders for every worker. Office sign-in used to do that,
+         mark those accounts dirty, and reg_account_save then replaced each data object.
+         reminderTargets() is empty on purpose. The screen reads clockDocItems instead. */
+      var remind = (guardApi() && guardApi().reminderTargets) ? guardApi().reminderTargets(OFFICE, ME, DB.users) : [];
+      remind.forEach(function (u) {
         var m = clockReminders(u); if (m && JSON.stringify(m) !== JSON.stringify(u.clockReminders || [])) u.clockReminders = m;
       });
       var crRes = await flushCleanRequests();               // golive2: first, so alerts / audit lines carry the real number
@@ -413,6 +423,12 @@
           if (hasFile) { try { await uploadFiles(c, r); pl = JSON.stringify(payload(c, r)); } catch (e) { failed++; firstErr = firstErr || e; continue; } }
           if (BASE[c][k] === undefined && c !== 'users') ins.push({ k: k, r: r, pl: pl }); else if (!INSERT_ONLY[c]) upd.push({ k: k, r: r, pl: pl });
         }
+        ins = ins.filter(function (x) {
+          var gi = guardApi();
+          var co = gi ? gi.companyOf(x.r) : '';
+          if (co && co !== 'cj') { if (gi) gi.guardWrite('insert ' + MAP[c], co, x.k); return false; }
+          return true;
+        });
         if (ins.length) {
           // ask for the saved row back only where the server fills something in (crew order number); many people may
           // add a row they cannot read afterwards (e.g. an audit line or an alert to the office)
@@ -430,15 +446,32 @@
           } else ins.forEach(function (x) { accept(c, x, (res.data || []).filter(function (y) { return y.id === x.k; })[0]); });
         }
         for (var u2 = 0; u2 < upd.length; u2++) {
-          var x = upd[u2], q;
-          if (c === 'users') q = await sb.rpc('reg_account_save', { p_id: x.k, p_data: JSON.parse(x.pl) });
-          else q = await sb.from(MAP[c]).update(Object.assign({ data: JSON.parse(x.pl) }, typed(c, x.r))).eq('id', x.k).select('id,data');
+          var x = upd[u2], q, G = guardApi(), localData = JSON.parse(x.pl), baseData = BASE[c][x.k] ? JSON.parse(BASE[c][x.k]) : {};
+          if (!G) { console.warn('[cj-guard] write guard missing; skipped update of ' + MAP[c] + ' ' + x.k); continue; }
+          if (G.companyOf(x.r) && G.companyOf(x.r) !== 'cj') { G.guardWrite('update ' + MAP[c], G.companyOf(x.r), x.k); continue; }
+          /* Fresh read, then merge only the keys that changed onto that row.
+             reg_account_save replaces all of data, so the merged object is what we send.
+             A failed read or a non-cj company_id skips the write. */
+          var read = await sb.from(MAP[c]).select('id,company_id,data').eq('id', x.k);
+          var row = !read.error && read.data && read.data[0];
+          if (read.error || !row) { failed++; firstErr = firstErr || read.error || { message: 'Could not read the saved row before updating it.' }; continue; }
+          var plan = G.planSave({ id: x.k, localCompany: G.companyOf(x.r), serverCompany: row.company_id || '', baseline: baseData, local: localData, serverData: row.data || {}, mustConfirmCompany: true });
+          if (plan.action === 'skip') continue;
+          if (plan.action === 'noop') { BASE[c][x.k] = x.pl; continue; }
+          if (c === 'users') q = await sb.rpc('reg_account_save', { p_id: x.k, p_data: plan.data });
+          else q = await sb.from(MAP[c]).update(Object.assign({ data: plan.data }, typed(c, x.r))).eq('id', x.k).eq('company_id', CO).select('id,data');
           if (q.error || (c !== 'users' && !(q.data || []).length)) { failed++; firstErr = firstErr || q.error || { message: 'Not allowed for your account.' }; continue; }
           accept(c, x, c === 'users' ? { id: x.k, data: q.data } : q.data[0]);
         }
         if (!NEVER_DELETE[c]) {
           for (var bk in BASE[c]) if (!seen[bk]) {
-            var del = await sb.from(MAP[c]).delete().eq('id', bk).select('id');
+            var peek = await sb.from(MAP[c]).select('id,company_id').eq('id', bk);
+            var prow = !peek.error && peek.data && peek.data[0];
+            if (peek.error) { failed++; firstErr = firstErr || peek.error; continue; }
+            if (!prow) { delete BASE[c][bk]; continue; }
+            var gd = guardApi();
+            if (!gd || !gd.guardWrite('delete ' + MAP[c], prow.company_id || '', bk).ok) { delete BASE[c][bk]; continue; }
+            var del = await sb.from(MAP[c]).delete().eq('id', bk).eq('company_id', CO).select('id');
             if (del.error || !(del.data || []).length) { failed++; firstErr = firstErr || del.error || { message: 'Not allowed to remove that.' }; } else delete BASE[c][bk];
           }
         }
@@ -446,8 +479,22 @@
       if (OFFICE) {
         var sp = JSON.stringify(settingsPayload());
         if (sp !== BASE.__settings) {
-          var s1 = await sb.from('reg_settings').upsert({ id: SETTINGS_ID, company_id: CO, data: JSON.parse(sp) }).select('id');   // golive2: CJ = 'cj-main'
-          if (s1.error) { failed++; firstErr = firstErr || s1.error; } else BASE.__settings = sp;
+          var sread = await sb.from('reg_settings').select('id,company_id,data').eq('id', SETTINGS_ID);
+          var srow = !sread.error && sread.data && sread.data[0];
+          var sdata = JSON.parse(sp), Gs = guardApi();
+          if (sread.error) { failed++; firstErr = firstErr || sread.error; }
+          else if (!Gs) { console.warn('[cj-guard] write guard missing; skipped reg_settings ' + SETTINGS_ID); }
+          else if (srow && srow.company_id && srow.company_id !== 'cj') { Gs.guardWrite('upsert reg_settings', srow.company_id, SETTINGS_ID); }
+          else if (srow) {
+            var spPlan = Gs.planSave({ id: SETTINGS_ID, serverCompany: srow.company_id || 'cj', localCompany: 'cj', baseline: BASE.__settings ? JSON.parse(BASE.__settings) : {}, local: sdata, serverData: srow.data || {}, mustConfirmCompany: true });
+            if (spPlan.action === 'write') {
+              var s1 = await sb.from('reg_settings').upsert({ id: SETTINGS_ID, company_id: CO, data: spPlan.data }).select('id');
+              if (s1.error) { failed++; firstErr = firstErr || s1.error; } else BASE.__settings = sp;
+            } else if (spPlan.action === 'noop') BASE.__settings = sp;
+          } else {
+            var sNew = await sb.from('reg_settings').upsert({ id: SETTINGS_ID, company_id: CO, data: sdata }).select('id');   // golive2: CJ = 'cj-main'
+            if (sNew.error) { failed++; firstErr = firstErr || sNew.error; } else BASE.__settings = sp;
+          }
         }
         var banks = (DB.settings && DB.settings.quizBanks) || {}, oldB = JSON.parse(BASE.__banks || '{}');
         for (var b in banks) if (JSON.stringify(banks[b]) !== JSON.stringify(oldB[b])) {
